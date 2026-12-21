@@ -758,7 +758,13 @@ impl Workbench {
     fn scm_active_resource_context(&self, context: &mut crate::contextkey::KeyContext) {
         let Some(document) = self.editors.pane_editor().map(|editor| editor.document()) else { return };
         let Some(provider) = self.scm_repository_of(&document.scheme, &document.path) else { return };
-        let is_resource = |resource: &Resource| uri_parts(&resource.uri).is_ok_and(|(scheme, path)| scheme == document.scheme && path == document.path);
+        // `key_context` is a hot path (docs/performance.md): only a resource with the editor's file name pays for
+        // `uri_parts`, which turns a Windows `/c:/...` path into the model's `C:\...`.
+        let name = document.path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let is_resource = |resource: &Resource| {
+            resource.uri["path"].as_str().is_some_and(|path| path.rsplit('/').next() == Some(name))
+                && uri_parts(&resource.uri).is_ok_and(|(scheme, path)| scheme == document.scheme && path == document.path)
+        };
         let has_changes = provider.groups.iter().any(|group| group.resources.iter().any(is_resource));
         context.insert("scmActiveResourceHasChanges".into(), json!(has_changes));
         // mainThreadSCM.ts `MainThreadSCMProvider.id`, not the extension's `id`.
