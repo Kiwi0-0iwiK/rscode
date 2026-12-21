@@ -6,11 +6,14 @@ use config::service::Settings;
 use exthost::scan::scan_extension;
 use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
+use storage::Storage;
 
 use super::reveal_path_items;
 use crate::host_sync::HostSync;
+use crate::keybindings::Os;
 use crate::languages::Languages;
 use crate::menus::{Entry, MenuAction, MenuId, MenuItem};
+use crate::notifications::Priority;
 use crate::theme::load_theme;
 use crate::workbench::Workbench;
 
@@ -358,29 +361,77 @@ fn the_editor_actions_toggle_restores_the_hidden_location(cx: &mut TestAppContex
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// windowTitle.ts `getTitleDecorations` with window.ts `handleWarnings`: a window of an elevated process (root off
-/// Windows) ends its title and its command center label with "[Administrator]" ("[Superuser]"), after the extension
-/// development prefix; off Windows a notification warns against running as root.
+/// windowTitle.ts `getTitleDecorations` with window.ts `handleWarnings`: a window of an elevated process ends its title
+/// and its command center label with "[Administrator]" ("[Superuser]" off Windows), after the extension development
+/// prefix; off Windows a notification warns against running as root.
 #[gpui::test]
 fn an_elevated_window_marks_its_title_and_command_center(cx: &mut TestAppContext) {
+    for (os, suffix, warning_count) in [(Os::Windows, "[Administrator]", 0), (Os::Macintosh, "[Superuser]", 1), (Os::Linux, "[Superuser]", 1)] {
+        let (workbench, cx) = elevation_workbench(cx);
+        let titles = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.window_title(), workbench.command_center_label()));
+        let name = crate::product::name_long();
+        workbench.update(cx, |workbench, _| workbench.set_admin(false, os));
+        assert_eq!(titles(cx), (name.to_string(), "Search".to_string()), "{os:?}");
+        assert_eq!(root_warnings(&workbench, cx).len(), 0, "{os:?}");
+        workbench.update(cx, |workbench, _| workbench.set_admin(true, os));
+        assert_eq!(titles(cx), (format!("{name} {suffix}"), format!("Search {suffix}")), "{os:?}");
+        assert_eq!(root_warnings(&workbench, cx).len(), warning_count, "{os:?}");
+        workbench.update(cx, |workbench, _| workbench.extension_development = true);
+        assert_eq!(titles(cx), (format!("[Extension Development Host] {name} {suffix}"), format!("[Extension Development Host] Search {suffix}")), "{os:?}");
+    }
+}
+
+/// The root warning after `restore_profile_state`, as main.rs orders them: with a stored Do Not Disturb it stays in the
+/// notifications center and shows no toast.
+#[gpui::test]
+fn the_root_warning_respects_a_stored_do_not_disturb(cx: &mut TestAppContext) {
+    for do_not_disturb in [false, true] {
+        let (workbench, cx) = elevation_workbench(cx);
+        let storage = Arc::new(Mutex::new(Storage::in_memory()));
+        storage.lock().unwrap().set("notifications.doNotDisturbMode", do_not_disturb.to_string());
+        workbench.update(cx, |workbench, cx| {
+            workbench.restore_profile_state(storage.clone(), storage);
+            workbench.set_admin(true, Os::Linux);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(root_warnings(&workbench, cx), [if do_not_disturb { Priority::Silent } else { Priority::Default }]);
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.notifications.toasts_visible()), !do_not_disturb);
+    }
+}
+
+fn elevation_workbench(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx))
+}
+
+/// The priority of each root warning in the notifications center.
+fn root_warnings(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<Priority> {
+    workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().filter(|item| item.message.raw.contains("as root user")).map(|item| item.priority).collect())
+}
+
+/// titlebarpart.css `.has-center`: the left and right areas start from the same width and grow alike, so in a wide
+/// window the command center's toolbar (the navigation buttons, the center and its 6px end) is centered in the bar.
+/// The room the right area keeps for the window controls must not count toward its share.
+#[gpui::test]
+fn the_command_center_is_centered_in_a_wide_window(cx: &mut TestAppContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = load_theme(&[themes], "Dark Modern").unwrap();
-    let dir = std::env::temp_dir().join(format!("code-gpui-title-admin-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("code-gpui-title-bar-centered-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("User")).unwrap();
     let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), None)));
-    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
-    let titles = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.window_title(), workbench.command_center_label()));
-    let name = crate::product::name_long().to_string();
-    assert_eq!(titles(cx), (name.clone(), "Search".to_string()));
-    let suffix = if cfg!(target_os = "windows") { "[Administrator]" } else { "[Superuser]" };
-    let warnings = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().filter(|item| item.message.raw.contains("as root user")).count());
-    workbench.update(cx, |workbench, _| workbench.set_admin(true));
-    assert_eq!(titles(cx), (format!("{name} {suffix}"), format!("Search {suffix}")));
-    assert_eq!(warnings(cx), if cfg!(target_os = "windows") { 0 } else { 1 });
-    workbench.update(cx, |workbench, _| workbench.extension_development = true);
-    assert_eq!(titles(cx), (format!("[Extension Development Host] {name} {suffix}"), format!("[Extension Development Host] Search {suffix}")));
+    let (_workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    for width in [1920., 2560.] {
+        cx.simulate_resize(gpui::size(px(width), px(800.)));
+        cx.run_until_parked();
+        let center = cx.debug_bounds("command-center-center").expect("the command center is drawn");
+        let back = cx.debug_bounds("workbench.action.navigateBack").expect("the back button is drawn");
+        let middle = (f32::from(back.left()) + f32::from(center.right()) + 6.) / 2.;
+        assert!((middle - width / 2.).abs() <= 0.5, "width {width}: back {back:?} center {center:?}, toolbar middle {middle}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -401,12 +452,140 @@ fn the_command_center_clears_the_menu_bar_in_a_narrow_window(cx: &mut TestAppCon
     let center = cx.debug_bounds("command-center-center").expect("the command center is drawn");
     let back = cx.debug_bounds("workbench.action.navigateBack").expect("the back button is drawn");
     assert!(back.right() <= center.left(), "back {back:?} center {center:?}");
-    // The custom menu bar's last title before Help is Terminal (menubar-6); macOS has the native menu instead.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let overflow = cx.debug_bounds("menubar-overflow").expect("the folded menus are drawn");
+        assert!(overflow.right() <= back.left(), "overflow {overflow:?} back {back:?} center {center:?}");
+    }
+    // The custom menu bar's last title before Help is Terminal (menubar-6) when there is no overflow.
+    #[cfg(target_os = "linux")]
     {
         let terminal = cx.debug_bounds("menubar-6").expect("the Terminal menu is drawn");
         assert!(terminal.right() <= back.left(), "terminal {terminal:?} back {back:?} center {center:?}");
     }
     assert!(center.right() <= px(760.), "center {center:?}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// menubar.ts `updateOverflowAction` and `showCustomMenu`: folding keeps the menu order and the hidden mnemonics.
+#[cfg(target_os = "windows")]
+#[gpui::test]
+fn the_windows_menu_bar_overflows_before_the_command_center_and_restores_on_resize(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let user = std::env::temp_dir().join(format!("code-gpui-windows-menubar-overflow-{}", std::process::id())).join("User");
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), user, None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    let selectors = ["menubar-0", "menubar-1", "menubar-2", "menubar-3", "menubar-4", "menubar-5", "menubar-6", "menubar-7"];
+    let names = ["File", "Edit", "Selection", "View", "Go", "Run", "Terminal", "Help"];
+    let resize = |width, cx: &mut VisualTestContext| {
+        cx.simulate_resize(gpui::size(px(width), px(600.)));
+        cx.run_until_parked();
+    };
+    let check_wide = |cx: &mut VisualTestContext| {
+        assert!(cx.debug_bounds("menubar-overflow").is_none());
+        assert!(selectors.iter().all(|selector| cx.debug_bounds(selector).is_some()));
+        let help = cx.debug_bounds("menubar-7").unwrap();
+        let back = cx.debug_bounds("workbench.action.navigateBack").unwrap();
+        assert!(help.right() <= back.left(), "help {help:?} back {back:?}");
+        help
+    };
+    let check_folded = |cx: &mut VisualTestContext| {
+        let overflow = cx.debug_bounds("menubar-overflow").expect("the overflow button is drawn");
+        let back = cx.debug_bounds("workbench.action.navigateBack").unwrap();
+        let forward = cx.debug_bounds("workbench.action.navigateForward").unwrap();
+        let center = cx.debug_bounds("command-center-center").unwrap();
+        assert!(overflow.right() <= back.left() && back.right() <= forward.left() && forward.right() <= center.left());
+        let shown = selectors.iter().take_while(|selector| cx.debug_bounds(selector).is_some()).count();
+        assert!(shown < selectors.len(), "a narrow title bar folds at least one menu");
+        assert!(selectors[shown..].iter().all(|selector| cx.debug_bounds(selector).is_none()));
+        for selector in &selectors[..shown] {
+            assert!(cx.debug_bounds(selector).unwrap().right() <= overflow.left());
+        }
+        (shown, overflow)
+    };
+    let popup_titles = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| {
+        let menu = workbench.context_menu.as_ref().expect("the menubar popup is open");
+        assert!(menu.menubar);
+        menu.levels[0].actions.iter().map(|action| match action {
+            MenuAction::Submenu { title, .. } => crate::menus::mnemonic_menu_label(title),
+            other => panic!("expected a folded menu, got {other:?}"),
+        }).collect::<Vec<_>>()
+    });
+
+    // At 13px GPUI's NoopTextSystem needs 430px for the eight padded titles, plus 35px for the app icon.
+    let wide = 1920.;
+    resize(wide, cx);
+    let help = check_wide(cx);
+    cx.simulate_click(help.center(), Modifiers::default());
+    let help_actions = workbench.read_with(cx, |workbench, _| workbench.context_menu.as_ref().unwrap().levels[0].actions.clone());
+    cx.simulate_keystrokes("escape escape");
+
+    resize(1055., cx);
+    let (shown, overflow) = check_folded(cx);
+    cx.simulate_click(overflow.center(), Modifiers::default());
+    assert_eq!(popup_titles(cx), names[shown..]);
+    cx.simulate_keystrokes("escape escape");
+    assert!(shown > 0, "the window still fits a top-level menu before the overflow");
+    cx.simulate_modifiers_change(Modifiers::alt());
+    cx.simulate_modifiers_change(Modifiers::none());
+    cx.simulate_keystrokes("left enter");
+    assert_eq!(popup_titles(cx), names[shown..]);
+    cx.simulate_keystrokes("escape escape");
+
+    resize(700., cx);
+    let (narrower, _) = check_folded(cx);
+    assert!(narrower < shown, "shrinking the window folds more titles");
+    cx.simulate_keystrokes("alt-h");
+    assert_eq!(popup_titles(cx), names[narrower..]);
+    workbench.read_with(cx, |workbench, _| {
+        let menu = workbench.context_menu.as_ref().unwrap();
+        assert_eq!(menu.levels.len(), 2);
+        assert_eq!(menu.levels[1].parent, Some(names.len() - narrower - 1));
+        assert_eq!(menu.levels[1].actions, help_actions);
+    });
+
+    resize(wide, cx);
+    check_wide(cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.context_menu.is_none()));
+}
+
+/// menubar.ts `showCustomMenu` routes a hidden mnemonic through More even before the toggle bar appears.
+#[cfg(target_os = "windows")]
+#[gpui::test]
+fn the_windows_toggle_menu_bar_keeps_folded_help_open_after_redraw(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let user = std::env::temp_dir().join(format!("code-gpui-windows-menubar-toggle-{}", std::process::id())).join("User");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("settings.json"), r#"{ "window.menuBarVisibility": "toggle" }"#).unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), user.clone(), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    cx.simulate_resize(gpui::size(px(700.), px(600.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("menubar-0").is_none());
+    assert!(cx.debug_bounds("menubar-overflow").is_none());
+
+    let check_help = |cx: &mut VisualTestContext| {
+        let overflow = cx.debug_bounds("menubar-overflow").expect("the overflow button is visible");
+        assert!(cx.debug_bounds("menubar-7").is_none());
+        workbench.read_with(cx, |workbench, _| {
+            let menu = workbench.context_menu.as_ref().expect("the overflow menu stays open");
+            assert!(menu.menubar);
+            assert_eq!(menu.levels.len(), 2);
+            assert_eq!(menu.levels[0].origin, overflow.bottom_left());
+            let parent = menu.levels[1].parent.expect("Help opens as a submenu");
+            let MenuAction::Submenu { title, .. } = &menu.levels[0].actions[parent] else { panic!("expected a folded menu") };
+            assert_eq!(crate::menus::mnemonic_menu_label(title), "Help");
+        });
+    };
+    cx.simulate_keystrokes("alt-h");
+    cx.run_until_parked();
+    check_help(cx);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    check_help(cx);
+    std::fs::remove_dir_all(user.parent().unwrap()).unwrap();
 }

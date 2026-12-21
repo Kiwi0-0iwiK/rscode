@@ -41,10 +41,12 @@ mod tests {
             .unwrap();
         #[cfg(unix)]
         let output = std::process::Command::new("id").arg("-u").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
         let answer = String::from_utf8(output.stdout).unwrap();
-        let expected = match cfg!(target_os = "windows") {
-            true => answer.trim() == "True",
-            false => answer.trim() == "0",
+        let expected = match answer.trim() {
+            "True" | "0" => true,
+            "False" => false,
+            id => id.parse::<u32>().map(|_| false).expect("a user id"),
         };
         assert_eq!(super::is_admin(), expected, "system answer {answer:?}");
     }
