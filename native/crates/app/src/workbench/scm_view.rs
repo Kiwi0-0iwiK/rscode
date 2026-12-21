@@ -759,10 +759,11 @@ impl Workbench {
         let Some(document) = self.editors.pane_editor().map(|editor| editor.document()) else { return };
         let Some(provider) = self.scm_repository_of(&document.scheme, &document.path) else { return };
         // `key_context` is a hot path (docs/performance.md): only a resource with the editor's file name pays for
-        // `uri_parts`, which turns a Windows `/c:/...` path into the model's `C:\...`.
+        // `uri_parts`, which turns a Windows `/c:/...` path into the model's `C:\...`. A non-file model's name keeps
+        // its URI's `?query` and `#fragment` (`uri_parts`), so the URI's last segment only has to start it.
         let name = document.path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         let is_resource = |resource: &Resource| {
-            resource.uri["path"].as_str().is_some_and(|path| path.rsplit('/').next() == Some(name))
+            resource.uri["path"].as_str().and_then(|path| path.rsplit('/').next()).is_some_and(|segment| name.starts_with(segment))
                 && uri_parts(&resource.uri).is_ok_and(|(scheme, path)| scheme == document.scheme && path == document.path)
         };
         let has_changes = provider.groups.iter().any(|group| group.resources.iter().any(is_resource));
