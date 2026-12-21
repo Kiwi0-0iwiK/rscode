@@ -358,6 +358,32 @@ fn the_editor_actions_toggle_restores_the_hidden_location(cx: &mut TestAppContex
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// windowTitle.ts `getTitleDecorations` with window.ts `handleWarnings`: a window of an elevated process (root off
+/// Windows) ends its title and its command center label with "[Administrator]" ("[Superuser]"), after the extension
+/// development prefix; off Windows a notification warns against running as root.
+#[gpui::test]
+fn an_elevated_window_marks_its_title_and_command_center(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-title-admin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    let titles = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.window_title(), workbench.command_center_label()));
+    let name = crate::product::name_long().to_string();
+    assert_eq!(titles(cx), (name.clone(), "Search".to_string()));
+    let suffix = if cfg!(target_os = "windows") { "[Administrator]" } else { "[Superuser]" };
+    let warnings = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().filter(|item| item.message.raw.contains("as root user")).count());
+    workbench.update(cx, |workbench, _| workbench.set_admin(true));
+    assert_eq!(titles(cx), (format!("{name} {suffix}"), format!("Search {suffix}")));
+    assert_eq!(warnings(cx), if cfg!(target_os = "windows") { 0 } else { 1 });
+    workbench.update(cx, |workbench, _| workbench.extension_development = true);
+    assert_eq!(titles(cx), (format!("[Extension Development Host] {name} {suffix}"), format!("[Extension Development Host] Search {suffix}")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// titlebarpart.css `.has-center`: in a narrow window the command center shrinks between the menu bar and the
 /// actions instead of overlapping the last menus, as it did when the center was absolutely centered.
 #[gpui::test]

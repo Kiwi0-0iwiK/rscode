@@ -394,6 +394,8 @@ pub struct Workbench {
     wait_markers: Vec<PathBuf>,
     /// `IEnvironmentService.isExtensionDevelopment`.
     pub extension_development: bool,
+    /// nativeHostService.ts `isAdmin` (`elevation::is_admin`): the title ends with "[Administrator]" or "[Superuser]".
+    is_admin: bool,
     /// The window's `--extensionDevelopmentPath` and `--extensionTestsPath`, kept for a host restart and a reload.
     pub development: Option<exthost::extension_development::ExtensionDevelopment>,
     /// The window's `--inspect[-brk]-extensions`, `--debugId` and `--extensionEnvironment`.
@@ -888,6 +890,7 @@ impl Workbench {
             wait_shown: Vec::new(),
             wait_markers: Vec::new(),
             extension_development: false,
+            is_admin: false,
             development: None,
             extension_host_debug: Default::default(),
             extension_host_starts: 0,
@@ -1866,31 +1869,57 @@ impl Workbench {
         let root_name = self.workspace().map(Workspace::label).unwrap_or_default();
         let active_editor = self.title_editor().map(|editor| self.editor_name(editor)).unwrap_or_default();
         let parts: Vec<_> = [active_editor, root_name].into_iter().filter(|part| !part.is_empty()).collect();
-        let title = match parts.is_empty() {
+        let mut title = match parts.is_empty() {
             true => crate::product::name_long().to_string(),
             false => parts.join(" \u{2014} "),
         };
-        self.title_decorated(title)
+        let (prefix, suffix) = self.title_decorations();
+        if let Some(prefix) = prefix {
+            title = format!("{prefix} {title}");
+        }
+        if let Some(suffix) = suffix {
+            title = format!("{title} {suffix}");
+        }
+        title
     }
 
     /// windowTitle.ts `getTitleDecorations`: "[Extension Development Host]" before the title in an extension
-    /// development window.
-    fn title_decorated(&self, title: String) -> String {
-        match self.extension_development {
-            true => format!("{} {title}", crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#devExtensionWindowTitlePrefix"), "[Extension Development Host]")),
-            false => title,
+    /// development window, and "[Administrator]" ("[Superuser]" off Windows) after it in an elevated one.
+    fn title_decorations(&self) -> (Option<String>, Option<String>) {
+        let prefix = self.extension_development.then(|| crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#devExtensionWindowTitlePrefix"), "[Extension Development Host]").into_owned());
+        let suffix = self.is_admin.then(|| match cfg!(target_os = "windows") {
+            true => crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#userIsAdmin"), "[Administrator]").into_owned(),
+            false => crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#userIsSudo"), "[Superuser]").into_owned(),
+        });
+        (prefix, suffix)
+    }
+
+    /// window.ts `handleWarnings`: whether the process is elevated (`elevation::is_admin`), which the title shows, and
+    /// off Windows a warning against running as root.
+    pub fn set_admin(&mut self, is_admin: bool) {
+        self.is_admin = is_admin;
+        if is_admin && !cfg!(target_os = "windows") {
+            self.notify_warning(crate::nls::localize_args("vs/workbench/electron-browser/window#runningAsRoot", "It is not recommended to run {0} as root user.", &[crate::product::name_short()]));
         }
     }
 
     /// windowTitle.ts `getCommandCenterLabel` with commandCenterControl.ts `showFileName: showTabs === 'none'`: the
-    /// active editor's short title, dirty marked, else the workspace name, else "Search", after the title decorations.
-    fn command_center_label(&self) -> String {
+    /// active editor's short title, dirty marked, else the workspace name, else "Search", with the title decorations.
+    pub(crate) fn command_center_label(&self) -> String {
         let file_name = self.title_editor().filter(|_| self.editor_show_tabs() == "none").map(|editor| {
             let dirty = if self.editor_shows_dirty(editor) { "\u{25cf} " } else { "" };
             format!("{dirty}{}", self.editor_name(editor))
         });
         let label = file_name.or_else(|| self.workspace().map(Workspace::label)).filter(|label| !label.is_empty());
-        self.title_decorated(label.unwrap_or_else(|| crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#commandCenterLabel.search"), "Search").into_owned()))
+        let mut label = label.unwrap_or_else(|| crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#commandCenterLabel.search"), "Search").into_owned());
+        let (prefix, suffix) = self.title_decorations();
+        if let Some(prefix) = prefix {
+            label = crate::nls::localize_args("vs/workbench/browser/parts/titlebar/windowTitle#commandCenterLabel.prefix", "{0} {1}", &[&prefix, &label]);
+        }
+        if let Some(suffix) = suffix {
+            label = crate::nls::localize_args("vs/workbench/browser/parts/titlebar/windowTitle#commandCenterLabel.suffix", "{0} {1}", &[&label, &suffix]);
+        }
+        label
     }
 
     /// commandCenterControl.ts `getTooltip`; its submenu has no keybinding, so "Search {0} \u{2014} {1}".

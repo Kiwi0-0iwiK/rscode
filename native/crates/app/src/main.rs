@@ -37,6 +37,7 @@ mod editor;
 mod editor_grid;
 mod navigation;
 mod editor_history;
+mod elevation;
 mod explorer;
 mod extension_enablement;
 mod extension_host_start;
@@ -850,6 +851,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
     workbench.extensions_viewlet.disabled_in_env = disabled_in_env.clone();
     workbench.extensions_viewlet.disable_all_in_env = disable_all_in_env;
     workbench.extension_development = development.is_some();
+    workbench.set_admin(elevation::is_admin());
     workbench.development = development.clone();
     workbench.extension_host_debug = host_debug.clone();
     workbench.proposed_api = proposed_api.clone();
