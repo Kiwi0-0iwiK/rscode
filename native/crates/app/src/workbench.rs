@@ -1905,7 +1905,7 @@ impl Workbench {
 
     /// windowTitle.ts `getCommandCenterLabel` with commandCenterControl.ts `showFileName: showTabs === 'none'`: the
     /// active editor's short title, dirty marked, else the workspace name, else "Search", with the title decorations.
-    pub(crate) fn command_center_label(&self) -> String {
+    fn command_center_label(&self) -> String {
         let file_name = self.title_editor().filter(|_| self.editor_show_tabs() == "none").map(|editor| {
             let dirty = if self.editor_shows_dirty(editor) { "\u{25cf} " } else { "" };
             format!("{dirty}{}", self.editor_name(editor))
